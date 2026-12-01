@@ -67,10 +67,31 @@ case "$platform/$action" in
     keep ;;
   Android/start)
     remote="/data/local/tmp/$name"
-    pid=$(run shell "screenrecord '$remote' </dev/null >/dev/null 2>&1 & echo \$!" | tr -d '\r')
+    # Keep the recorder alive when the non-interactive adb shell closes.
+    pid=$(run shell -T "
+      video='$remote'
+      log='$remote.log'
+      start_recorder() {
+        (trap '' HUP; exec screenrecord \"\$@\" \"\$video\") </dev/null >\"\$log\" 2>&1 &
+        child=\$!
+        sleep 1
+        kill -0 \"\$child\" 2>/dev/null
+      }
+      if start_recorder; then
+        echo \"\$child\"
+      elif grep -Eqi 'encoder|codec|configure|display|resolution|size' \"\$log\"; then
+        rm -f \"\$video\"
+        if start_recorder --size 720x1280 --bit-rate 4000000; then
+          echo \"\$child\"
+        else
+          cat \"\$log\" >&2
+          exit 1
+        fi
+      else
+        cat \"\$log\" >&2
+        exit 1
+      fi" | tr -d '\r') || fail 'Android 录屏未启动。'
     [[ "$pid" =~ ^[0-9]+$ ]] || fail '未取得 Android 录屏进程。'
-    sleep 0.4
-    run shell "kill -0 $pid" || fail 'Android 录屏未启动。'
     printf '%s\n' "$pid" ;;
   Android/stop)
     remote="/data/local/tmp/$name"
@@ -85,7 +106,7 @@ case "$platform/$action" in
       if run pull "$remote" "$temp/$name" && [[ -s "$temp/$name" ]] &&
         /usr/bin/grep -aq 'moov' "$temp/$name"; then
         keep
-        run shell rm -f "$remote" >/dev/null 2>&1 || true
+        run shell rm -f "$remote" "$remote.log" >/dev/null 2>&1 || true
         exit
       fi
       sleep 1
