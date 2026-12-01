@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Darwin
 import CoreMediaIO
 import CoreImage
 import ImageIO
@@ -171,6 +172,9 @@ final class CaptureApp: NSObject, NSApplicationDelegate {
     let quickTimeButton = NSButton(title: "打开 QuickTime", target: nil, action: nil)
     private var devices: [Device] = []
     private var hardware: [Device] = []
+    private var appleDevices: [Device] = []
+    private let appleDiscoveryQueue = DispatchQueue(label: "devicecapture.discovery")
+    private var discoveringApple = false
     private var busy = false
     private var refreshing = false
     private var recording: Recording?
@@ -180,7 +184,7 @@ final class CaptureApp: NSObject, NSApplicationDelegate {
     private let wiredCaptureSelector = CMIOObjectPropertySelector(kCMIOHardwarePropertyAllowScreenCaptureDevices)
     private var lastFile: URL?
     private let defaultsKey = "usbRecording"
-    private lazy var bridge = Bundle.main.url(forResource: "capture", withExtension: "sh")!
+    private let bridge = Bundle.main.url(forResource: "capture", withExtension: "sh")!
     private var selected: Device? { devices.indices.contains(chooser.indexOfSelectedItem) ? devices[chooser.indexOfSelectedItem] : nil }
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -189,8 +193,8 @@ final class CaptureApp: NSObject, NSApplicationDelegate {
         enableIOS()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            guard let self, !self.busy, !self.refreshing else { return }
-            self.updateDevices()
+            guard let self, !self.busy else { return }
+            self.discoverAppleDevices()
         }
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -261,7 +265,7 @@ final class CaptureApp: NSObject, NSApplicationDelegate {
             mScope: .init(kCMIOObjectPropertyScopeGlobal), mElement: .init(kCMIOObjectPropertyElementMain))
         CMIOObjectAddPropertyListenerBlock(CMIOObjectID(kCMIOObjectSystemObject), &devicesAddress, .main) { [weak self] _, _ in
             guard let self, !self.busy else { return }
-            self.updateDevices()
+            self.discoverAppleDevices()
         }
     }
 
@@ -269,7 +273,7 @@ final class CaptureApp: NSObject, NSApplicationDelegate {
         AVCaptureDevice.requestAccess(for: .video) { granted in
             DispatchQueue.main.async {
                 self.show(granted ? "iOS 采集已授权。请解锁设备并点「信任」。" : "请在「系统设置 → 隐私与安全性 → 相机」允许本工具。")
-                self.updateDevices()
+                self.discoverAppleDevices()
             }
         }
     }
@@ -279,16 +283,30 @@ final class CaptureApp: NSObject, NSApplicationDelegate {
         show("QuickTime 备用：文件 → 新建影片录制 → 选择已连接的 iPhone 或 iPad。")
     }
 
+    private func discoverAppleDevices() {
+        guard !discoveringApple else { return }
+        discoveringApple = true
+        appleDiscoveryQueue.async {
+            let found = IOSCapture.devices().map { Device(platform: "iOS", id: $0.uniqueID, name: $0.localizedName) }
+            DispatchQueue.main.async {
+                self.discoveringApple = false
+                self.appleDevices = found
+                self.updateDevices()
+            }
+        }
+    }
+
     private func updateDevices() {
         let old = selected
-        let apple = IOSCapture.devices().map { Device(platform: "iOS", id: $0.uniqueID, name: $0.localizedName) }
-        let next = (hardware + apple).sorted { ($0.platform, $0.name, $0.id) < ($1.platform, $1.name, $1.id) }
+        let next = (hardware + appleDevices).sorted { ($0.platform, $0.name, $0.id) < ($1.platform, $1.name, $1.id) }
         if next != devices || chooser.numberOfItems == 0 {
             devices = next
             chooser.removeAllItems()
             if devices.isEmpty { chooser.addItem(withTitle: "没有可用设备") }
             else { chooser.addItems(withTitles: devices.map(\.title)) }
-            if let old, let index = devices.firstIndex(of: old) { chooser.selectItem(at: index) }
+            if let old, let index = devices.firstIndex(where: { $0.platform == old.platform && $0.id == old.id }) {
+                chooser.selectItem(at: index)
+            }
         }
         updateButtons()
     }
@@ -296,7 +314,8 @@ final class CaptureApp: NSObject, NSApplicationDelegate {
     @objc private func refresh() {
         guard !refreshing, !busy else { return }
         refreshing = true
-        updateDevices()
+        updateButtons()
+        discoverAppleDevices()
         show("正在查找已连接的设备…")
         DispatchQueue.global(qos: .userInitiated).async {
             var found: [Device] = []
@@ -323,20 +342,40 @@ final class CaptureApp: NSObject, NSApplicationDelegate {
     }
 
     private func command(_ args: [String]) throws -> String {
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("device-capture-\(UUID().uuidString).log")
+        guard FileManager.default.createFile(atPath: output.path, contents: nil) else {
+            throw CaptureError("无法创建采集命令的临时日志。")
+        }
+        defer { try? FileManager.default.removeItem(at: output) }
+        let log = try FileHandle(forUpdating: output)
+        defer { try? log.close() }
+
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/bash")
         task.arguments = [bridge.path] + args
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
+        task.standardInput = FileHandle.nullDevice
+        task.standardOutput = log
+        task.standardError = log
+        let finished = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in finished.signal() }
         try task.run()
-        let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + (args.contains("export") ? 240 : 30), execute: timeout)
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        timeout.cancel()
+
+        let seconds = args[1] == "list" ? 6 : (args[1] == "export" ? 240 : 30)
+        guard finished.wait(timeout: .now() + .seconds(seconds)) == .success else {
+            if task.isRunning {
+                task.terminate()
+                if finished.wait(timeout: .now() + .seconds(1)) == .timedOut, task.isRunning {
+                    kill(task.processIdentifier, SIGKILL)
+                }
+            }
+            throw CaptureError("\(args[0]) 设备命令超时。请检查 USB 连接后重试。")
+        }
+        try log.seek(toOffset: 0)
+        let data = try log.readToEnd() ?? Data()
         let result = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard task.terminationStatus == 0 else { throw CaptureError(result.isEmpty ? "设备命令失败或超时。" : String(result.suffix(420))) }
+        guard task.terminationStatus == 0 else {
+            throw CaptureError(result.isEmpty ? "设备命令失败。" : String(result.suffix(420)))
+        }
         return result
     }
 
